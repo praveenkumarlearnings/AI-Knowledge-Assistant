@@ -1,13 +1,14 @@
 
+import hashlib
 import streamlit as st
 
 from main import chat_with_gemini
-from agent import create_pdf_agent, chat_with_pdf
+from agent import create_multi_pdf_agent, chat_with_pdf
 
 
-# ---------------------------------
-# 1. Page configuration
-# ---------------------------------
+# =====================================================
+# 1. PAGE CONFIGURATION
+# =====================================================
 
 st.set_page_config(
     page_title="AI Knowledge Assistant",
@@ -18,30 +19,32 @@ st.set_page_config(
 st.title("🤖 AI Knowledge Assistant")
 
 st.caption(
-    "General Gemini Chatbot + PDF RAG AI Agent"
+    "General Gemini Chat + Multi-Document RAG Agent"
 )
 
 
-# ---------------------------------
-# 2. Initialize session state
-# ---------------------------------
+# =====================================================
+# 2. INITIALIZE SESSION STATE
+# =====================================================
 
-if "general_messages" not in st.session_state:
-    st.session_state.general_messages = []
+defaults = {
+    "general_messages": [],
+    "pdf_messages": [],
+    "pdf_agent": None,
+    "pdf_file_signature": None,
+    "indexed_document_names": [],
+    "indexed_chunk_count": 0
+}
 
-if "pdf_messages" not in st.session_state:
-    st.session_state.pdf_messages = []
+for key, value in defaults.items():
 
-if "pdf_agent" not in st.session_state:
-    st.session_state.pdf_agent = None
-
-if "pdf_file_name" not in st.session_state:
-    st.session_state.pdf_file_name = None
+    if key not in st.session_state:
+        st.session_state[key] = value
 
 
-# ---------------------------------
-# 3. Sidebar
-# ---------------------------------
+# =====================================================
+# 3. SIDEBAR
+# =====================================================
 
 st.sidebar.title("Chatbot Settings")
 
@@ -49,7 +52,7 @@ mode = st.sidebar.selectbox(
     "Choose Chatbot",
     [
         "General Gemini Chat",
-        "PDF RAG Agent"
+        "Multi-Document RAG Agent"
     ]
 )
 
@@ -64,15 +67,17 @@ if st.sidebar.button("Clear Current Chat"):
     st.rerun()
 
 
-# ---------------------------------
-# 4. General Chat UI
-# ---------------------------------
+# =====================================================
+# 4. GENERAL GEMINI CHAT
+# =====================================================
 
 if mode == "General Gemini Chat":
 
     st.subheader("💬 General AI Chat")
 
-    st.info("Ask anything. Gemini will generate an answer.")
+    st.info(
+        "Ask anything. Gemini will generate an answer."
+    )
 
     messages = st.session_state.general_messages
 
@@ -117,67 +122,152 @@ if mode == "General Gemini Chat":
         st.rerun()
 
 
-# ---------------------------------
-# 5. PDF RAG Chat UI
-# ---------------------------------
+# =====================================================
+# 5. MULTI-DOCUMENT RAG AGENT
+# =====================================================
 
 else:
 
-    st.subheader("📄 PDF Document Chat")
+    st.subheader("📚 Multi-Document RAG Assistant")
 
     st.write(
-        "Upload a PDF document and ask questions about its content."
+        "Upload multiple PDFs and ask questions "
+        "across all indexed documents."
     )
 
-    uploaded_file = st.file_uploader(
-        "Upload your PDF",
-        type=["pdf"]
+    # -------------------------------------------------
+    # A. MULTIPLE PDF UPLOAD
+    # -------------------------------------------------
+
+    uploaded_files = st.file_uploader(
+        "Upload PDF documents",
+        type=["pdf"],
+        accept_multiple_files=True
     )
 
-    if uploaded_file:
+    # -------------------------------------------------
+    # B. DETECT UPLOAD CHANGES
+    # -------------------------------------------------
 
-        # Reset old agent when a different file is selected
-        if (
-            st.session_state.pdf_file_name
-            != uploaded_file.name
+    current_signature = tuple(
+        (
+            file.name,
+            hashlib.sha256(
+                file.getvalue()
+            ).hexdigest()
+        )
+        for file in uploaded_files
+    )
+
+    if (
+        current_signature
+        != st.session_state.pdf_file_signature
+    ):
+
+        st.session_state.pdf_agent = None
+        st.session_state.pdf_messages = []
+        st.session_state.pdf_file_signature = current_signature
+
+    # -------------------------------------------------
+    # C. DISPLAY SELECTED FILES
+    # -------------------------------------------------
+
+    if uploaded_files:
+
+        st.write("### Selected PDF documents")
+
+        for file in uploaded_files:
+
+            st.write(
+                f"📄 {file.name} "
+                f"({file.size / 1024:.1f} KB)"
+            )
+
+        # -------------------------------------------------
+        # D. PROCESS ALL UPLOADED FILES
+        # -------------------------------------------------
+
+        if st.button(
+            "Process All PDFs",
+            type="primary"
         ):
-
-            st.session_state.pdf_agent = None
-            st.session_state.pdf_file_name = uploaded_file.name
-            st.session_state.pdf_messages = []
-
-        if st.button("Process PDF", type="primary"):
 
             try:
 
                 with st.spinner(
-                    "Extracting text, creating embeddings and indexing PDF..."
+                    "Extracting PDFs, creating embeddings, "
+                    "indexing documents and building search..."
                 ):
 
-                    agent, chunk_count = create_pdf_agent(
-                        uploaded_file
+                    (
+                        agent,
+                        total_chunks,
+                        document_names
+                    ) = create_multi_pdf_agent(
+                        uploaded_files
                     )
 
                     st.session_state.pdf_agent = agent
 
+                    st.session_state.indexed_chunk_count = total_chunks
+
+                    st.session_state.indexed_document_names = document_names
+
                 st.success(
-                    f"PDF indexed successfully! "
-                    f"{chunk_count} chunks created."
+                    "Knowledge base processed successfully!"
+                )
+
+                st.info(
+                    f"Total indexed chunks: {total_chunks}"
                 )
 
             except Exception as e:
 
-                st.error(f"PDF Processing Error: {e}")
+                st.session_state.pdf_agent = None
 
-    # Display PDF chat history
+                st.error(
+                    f"PDF Processing Error: {e}"
+                )
+
+    else:
+
+        st.info(
+            "Upload one or more PDFs to start."
+        )
+
+    # -------------------------------------------------
+    # E. DISPLAY INDEXED KNOWLEDGE BASE
+    # -------------------------------------------------
+
+    if st.session_state.indexed_document_names:
+
+        with st.expander(
+            "View documents in the shared knowledge base"
+        ):
+
+            for name in st.session_state.indexed_document_names:
+                st.write(f"📄 {name}")
+
+            st.caption(
+                f"Total indexed chunks: "
+                f"{st.session_state.indexed_chunk_count}"
+            )
+
+    # -------------------------------------------------
+    # F. DISPLAY CHAT HISTORY
+    # -------------------------------------------------
+
     for message in st.session_state.pdf_messages:
 
         with st.chat_message(message["role"]):
             st.markdown(message["content"])
 
-    # PDF question input
+    # -------------------------------------------------
+    # G. ASK QUESTIONS
+    # -------------------------------------------------
+
     question = st.chat_input(
-        "Ask a question about your PDF..."
+        "Ask a question across your PDFs..."
     )
 
     if question:
@@ -185,7 +275,7 @@ else:
         if st.session_state.pdf_agent is None:
 
             st.warning(
-                "Please upload and process a PDF first."
+                "Please upload and process your PDFs first."
             )
 
         else:
@@ -198,7 +288,7 @@ else:
             try:
 
                 with st.spinner(
-                    "Searching document and generating answer..."
+                    "Searching all documents and generating an answer..."
                 ):
 
                     response = chat_with_pdf(
@@ -215,6 +305,8 @@ else:
 
                 st.session_state.pdf_messages.pop()
 
-                st.error(f"PDF Agent Error: {e}")
+                st.error(
+                    f"PDF Agent Error: {e}"
+                )
 
             st.rerun()
