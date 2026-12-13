@@ -43,7 +43,6 @@ DEBUG_RETRIEVAL = True
 
 _reranker = None
 
-# Store retrieved contexts separately for each execution context.
 _retrieved_contexts = ContextVar(
     "retrieved_contexts",
     default=None
@@ -55,10 +54,6 @@ _retrieved_contexts = ContextVar(
 # =====================================================
 
 def get_last_retrieved_context():
-    """
-    Return all contexts retrieved during the most
-    recent chat_with_pdf() execution in this context.
-    """
 
     contexts = _retrieved_contexts.get()
 
@@ -95,9 +90,6 @@ def get_reranker():
 # =====================================================
 
 def tokenize_text(text: str):
-    """
-    Normalize text for BM25 keyword retrieval.
-    """
 
     tokens = re.findall(r"\w+", text.lower())
 
@@ -110,7 +102,6 @@ def tokenize_text(text: str):
     expanded_tokens = list(tokens)
 
     for token in tokens:
-
         expanded_tokens.extend(
             synonyms.get(token, [])
         )
@@ -176,9 +167,8 @@ def load_all_chunks(vector_store):
 def build_bm25_index(chunks):
 
     if not chunks:
-
         raise ValueError(
-            "No documents are indexed in ChromaDB."
+            "No documents are available to build the BM25 index."
         )
 
     tokenized_chunks = [
@@ -227,7 +217,6 @@ def print_ranking(title, documents, scores=None):
         )
 
         if scores is not None:
-
             details += (
                 f" | Score: {float(scores[rank - 1]):.6f}"
             )
@@ -243,15 +232,6 @@ def reciprocal_rank_fusion(
     ranked_lists,
     rrf_constant=RRF_CONSTANT
 ):
-    """
-    Combine ranked document lists using RRF.
-
-    RRF score = 1 / (constant + rank)
-
-    Returns:
-        fused_scores
-        documents
-    """
 
     fused_scores = {}
     documents = {}
@@ -292,27 +272,28 @@ def hybrid_search(
     candidate_k=RERANK_CANDIDATE_K,
     reranker=None,
     source_filter=None,
+    document_id_filter=None,
     return_scores=False,
     retrieval_mode="full"
 ):
     """
     Retrieval modes:
 
-    1. chroma:
-       ChromaDB semantic search only.
+    chroma:
+        ChromaDB semantic search only.
 
-    2. rerank:
-       ChromaDB + CrossEncoder.
+    rerank:
+        ChromaDB + CrossEncoder.
 
-    3. hybrid:
-       ChromaDB + BM25 + initial RRF.
+    hybrid:
+        ChromaDB + BM25 + initial RRF.
 
-    4. full:
-       ChromaDB + BM25 + initial RRF
-       + CrossEncoder + final RRF.
+    full:
+        ChromaDB + BM25 + initial RRF
+        + CrossEncoder + final RRF.
 
-    return_scores=True:
-       Returns (Document, score) tuples.
+    document_id_filter:
+        Restricts retrieval to specific uploaded PDF IDs.
     """
 
     # -------------------------------------------------
@@ -333,26 +314,34 @@ def hybrid_search(
     ]
 
     if retrieval_mode not in valid_modes:
-
         raise ValueError(
             "retrieval_mode must be "
             "'chroma', 'rerank', 'hybrid', or 'full'."
         )
 
     if isinstance(source_filter, str):
-
         source_filter = source_filter.strip() or None
 
+    if document_id_filter is not None:
+        document_id_filter = set(document_id_filter)
+
     # -------------------------------------------------
-    # B. SOURCE FILTER
+    # B. FILTER ELIGIBLE CHUNKS
     # -------------------------------------------------
 
     eligible_indices = [
         index
         for index, doc in enumerate(chunks)
         if (
-            not source_filter
-            or doc.metadata.get("source") == source_filter
+            (
+                not source_filter
+                or doc.metadata.get("source") == source_filter
+            )
+            and
+            (
+                document_id_filter is None
+                or doc.metadata.get("document_id") in document_id_filter
+            )
         )
     ]
 
@@ -370,6 +359,7 @@ def hybrid_search(
         print("Question:", question)
         print("Retrieval mode:", retrieval_mode)
         print("Source filter:", source_filter)
+        print("Document ID filter:", document_id_filter)
         print("Eligible chunks:", len(eligible_chunks))
 
     # -------------------------------------------------
@@ -384,7 +374,16 @@ def hybrid_search(
         )
     }
 
-    if source_filter:
+    # Restrict ChromaDB itself to the uploaded PDFs.
+    if document_id_filter is not None:
+
+        search_kwargs["filter"] = {
+            "document_id": {
+                "$in": list(document_id_filter)
+            }
+        }
+
+    elif source_filter:
 
         search_kwargs["filter"] = {
             "source": source_filter
@@ -394,13 +393,30 @@ def hybrid_search(
         **search_kwargs
     )
 
+    # Additional defensive filtering.
+    if document_id_filter is not None:
+
+        vector_results = [
+            doc
+            for doc in vector_results
+            if doc.metadata.get("document_id") in document_id_filter
+        ]
+
+    if source_filter:
+
+        vector_results = [
+            doc
+            for doc in vector_results
+            if doc.metadata.get("source") == source_filter
+        ]
+
     print_ranking(
         "CHROMA RESULTS",
         vector_results
     )
 
     # -------------------------------------------------
-    # D. CHROMA-ONLY EXPERIMENT
+    # D. CHROMA-ONLY RETRIEVAL
     # -------------------------------------------------
 
     if retrieval_mode == "chroma":
@@ -421,7 +437,7 @@ def hybrid_search(
         ]
 
     # -------------------------------------------------
-    # E. CHROMA + CROSS-ENCODER EXPERIMENT
+    # E. CHROMA + CROSS-ENCODER
     # -------------------------------------------------
 
     if retrieval_mode == "rerank":
@@ -435,20 +451,6 @@ def hybrid_search(
 
         if not candidate_documents:
             return []
-
-        if DEBUG_RETRIEVAL:
-
-            print("\nRERANK CANDIDATE CHUNKS:")
-
-            for rank, doc in enumerate(
-                candidate_documents,
-                start=1
-            ):
-
-                print(
-                    rank,
-                    get_chunk_id(doc)
-                )
 
         pairs = [
             (question, doc.page_content)
@@ -561,7 +563,7 @@ def hybrid_search(
     )
 
     # -------------------------------------------------
-    # H. HYBRID-ONLY EXPERIMENT
+    # H. HYBRID-ONLY RETRIEVAL
     # -------------------------------------------------
 
     if retrieval_mode == "hybrid":
@@ -569,9 +571,7 @@ def hybrid_search(
         top_results = [
             (
                 doc,
-                initial_candidate_scores[
-                    get_chunk_id(doc)
-                ]
+                initial_candidate_scores[get_chunk_id(doc)]
             )
             for doc in candidate_documents[:k]
         ]
@@ -636,15 +636,10 @@ def hybrid_search(
     # J. FINAL RRF FUSION
     # -------------------------------------------------
 
-    # Combine initial RRF ranking and CrossEncoder ranking.
-    # Raw CrossEncoder scores are not directly added.
-
-    initial_ranked_documents = candidate_documents
-
     final_rrf_scores, final_documents = (
         reciprocal_rank_fusion(
             ranked_lists=[
-                initial_ranked_documents,
+                candidate_documents,
                 crossencoder_ranked_documents
             ]
         )
@@ -732,13 +727,11 @@ def create_multi_pdf_agent(uploaded_files):
     api_key = os.getenv("GEMINI_API_KEY")
 
     if not api_key:
-
         raise ValueError(
             "GEMINI_API_KEY is missing in your .env file."
         )
 
     if not uploaded_files:
-
         raise ValueError(
             "Please upload at least one PDF."
         )
@@ -753,8 +746,14 @@ def create_multi_pdf_agent(uploaded_files):
 
     new_chunks_added = 0
 
+    # IDs belonging only to this upload operation.
+    uploaded_document_ids = set()
+
+    # Used for display in the UI.
+    uploaded_source_names = set()
+
     # -------------------------------------------------
-    # A. PROCESS EACH PDF
+    # A. PROCESS EACH UPLOADED PDF
     # -------------------------------------------------
 
     for uploaded_file in uploaded_files:
@@ -766,14 +765,17 @@ def create_multi_pdf_agent(uploaded_files):
         pdf_bytes = uploaded_file.getvalue()
 
         if not pdf_bytes:
-
             raise ValueError(
                 f"{uploaded_file.name} is empty."
             )
 
+        # Content-based document identity.
         document_id = hashlib.sha256(
             pdf_bytes
         ).hexdigest()[:16]
+
+        uploaded_document_ids.add(document_id)
+        uploaded_source_names.add(uploaded_file.name)
 
         pdf_path = None
 
@@ -792,7 +794,6 @@ def create_multi_pdf_agent(uploaded_files):
             pages = loader.load()
 
             if not pages:
-
                 raise ValueError(
                     f"No readable pages in {uploaded_file.name}."
                 )
@@ -802,11 +803,11 @@ def create_multi_pdf_agent(uploaded_files):
             )
 
             if not document_chunks:
-
                 raise ValueError(
                     f"No text extracted from {uploaded_file.name}."
                 )
 
+            # Attach metadata to every chunk.
             for index, chunk in enumerate(document_chunks):
 
                 chunk_id = f"{document_id}_{index}"
@@ -817,9 +818,11 @@ def create_multi_pdf_agent(uploaded_files):
 
                 page = chunk.metadata.get("page")
 
+                # PyPDFLoader uses zero-based page numbers.
                 if isinstance(page, int):
                     chunk.metadata["page"] = page + 1
 
+            # Check which chunks already exist.
             existing_data = vector_store.get()
 
             existing_ids = set(
@@ -859,7 +862,7 @@ def create_multi_pdf_agent(uploaded_files):
                 os.remove(pdf_path)
 
     # -------------------------------------------------
-    # B. LOAD COMPLETE KNOWLEDGE BASE
+    # B. LOAD PERSISTENT KNOWLEDGE BASE
     # -------------------------------------------------
 
     all_chunks = load_all_chunks(
@@ -867,58 +870,74 @@ def create_multi_pdf_agent(uploaded_files):
     )
 
     if not all_chunks:
-
         raise ValueError(
             "No documents are available in the knowledge base."
         )
 
     # -------------------------------------------------
-    # C. BUILD BM25
+    # C. SCOPE CHUNKS TO CURRENT UPLOAD ONLY
+    # -------------------------------------------------
+
+    scoped_chunks = [
+        doc
+        for doc in all_chunks
+        if doc.metadata.get("document_id") in uploaded_document_ids
+    ]
+
+    if not scoped_chunks:
+        raise ValueError(
+            "No chunks found for the currently uploaded PDFs."
+        )
+
+    print("\n========== UPLOAD SCOPE ==========")
+    print("Uploaded document IDs:", uploaded_document_ids)
+    print("Current upload chunk count:", len(scoped_chunks))
+    print("==================================")
+
+    # -------------------------------------------------
+    # D. BUILD BM25 ONLY FOR CURRENT UPLOAD
     # -------------------------------------------------
 
     bm25 = build_bm25_index(
-        all_chunks
+        scoped_chunks
     )
 
     # -------------------------------------------------
-    # D. LOAD RERANKER
+    # E. LOAD RERANKER
     # -------------------------------------------------
 
     reranker = get_reranker()
 
     # -------------------------------------------------
-    # E. DOCUMENT SEARCH TOOL
+    # F. DOCUMENT SEARCH TOOL
     # -------------------------------------------------
 
     @tool
-    def search_documents(
-        question: str,
-        source_name: str = ""
-    ) -> str:
+    def search_documents(question: str) -> str:
         """
-        Search the shared knowledge base.
+        Search only the PDFs uploaded in the current session.
 
-        Use source_name to filter by an exact PDF filename.
-        Leave source_name empty to search all indexed PDFs.
+        The search includes all PDFs in the current upload,
+        but never searches older unrelated indexed PDFs.
         """
 
         results = hybrid_search(
             question=question,
             vector_store=vector_store,
             bm25=bm25,
-            chunks=all_chunks,
+            chunks=scoped_chunks,
             k=FINAL_TOP_K,
             candidate_k=RERANK_CANDIDATE_K,
             reranker=reranker,
-            source_filter=source_name,
+            document_id_filter=uploaded_document_ids,
             retrieval_mode="full"
         )
 
         if not results:
 
             context_text = (
-                "No relevant information was found. "
-                "Check the question or requested source filename."
+                "No relevant information was found "
+                "in the currently uploaded PDFs."
             )
 
             contexts = _retrieved_contexts.get()
@@ -950,7 +969,7 @@ def create_multi_pdf_agent(uploaded_files):
 
         context_text = "\n\n".join(context)
 
-        # Capture the exact context returned to Gemini.
+        # Capture exact retrieved context for evaluation.
         contexts = _retrieved_contexts.get()
 
         if contexts is not None:
@@ -959,9 +978,8 @@ def create_multi_pdf_agent(uploaded_files):
         return context_text
 
     # -------------------------------------------------
-    # F. CREATE GEMINI AGENT
+    # G. CREATE GEMINI AGENT
     # -------------------------------------------------
-
 
     agent = create_agent(
         model="google_genai:gemini-3.5-flash-lite",
@@ -969,18 +987,17 @@ def create_multi_pdf_agent(uploaded_files):
         system_prompt="""
 You are an intelligent Multi-Document Question Answering AI Agent.
 
-You have access to a shared knowledge base containing multiple PDFs.
+You have access only to the PDFs uploaded in the current session.
 
 INSTRUCTIONS:
 
 1. For document-related questions, always use the
    search_documents tool.
 
-2. Search across all indexed PDFs unless the user
-   specifies an exact PDF filename.
+2. Search only the currently uploaded PDFs.
 
-3. Use source_name to filter by an exact filename
-   when the user requests a particular document.
+3. Never use information from previously indexed,
+   unrelated, or older PDFs.
 
 4. Base every factual answer strictly on retrieved
    document content.
@@ -1028,37 +1045,35 @@ INSTRUCTIONS:
 12. Mention the source filename and page number for
     factual claims whenever available.
 
-13. If multiple documents contain conflicting information,
-    explain the conflict instead of choosing one without
-    justification.
+13. If multiple uploaded documents contain conflicting
+    information, explain the conflict instead of choosing
+    one without justification.
 
 14. If the user asks a general question unrelated to
     uploaded documents, respond appropriately without
     pretending the documents contain the answer.
+
+15. Do not claim that information exists in a PDF unless
+    it is supported by the retrieved context.
 """
     )
 
-    
-    
-    # G. INDEX INFORMATION
+    # -------------------------------------------------
+    # H. INDEX INFORMATION FOR THE UI
     # -------------------------------------------------
 
-    indexed_document_names = sorted({
-        doc.metadata.get(
-            "source",
-            "Unknown"
-        )
-        for doc in all_chunks
-    })
+    indexed_document_names = sorted(
+        uploaded_source_names
+    )
 
     print("\nKnowledge base initialization complete.")
-    print("Total indexed chunks:", len(all_chunks))
+    print("Total chunks in current upload:", len(scoped_chunks))
     print("New chunks added:", new_chunks_added)
     print("Indexed documents:", indexed_document_names)
 
     return (
         agent,
-        len(all_chunks),
+        len(scoped_chunks),
         indexed_document_names
     )
 
@@ -1071,9 +1086,7 @@ def chat_with_pdf(agent, question: str):
     """
     Execute the RAG agent for one question.
 
-    A fresh context collector is created for every
-    question. Retrieved contexts can subsequently
-    be accessed through get_last_retrieved_context().
+    A fresh context collector is created for every question.
     """
 
     _retrieved_contexts.set([])
@@ -1106,7 +1119,6 @@ def chat_with_pdf(agent, question: str):
             if isinstance(item, dict):
 
                 if item.get("type") == "text":
-
                     text_parts.append(
                         item.get("text", "")
                     )
@@ -1127,24 +1139,13 @@ def multi_query_search(
     candidate_k=12,
 ):
     """
-    Retrieve documents using multiple focused queries.
-
-    Steps:
-    1. Select focused search queries.
-    2. Retrieve candidates using ChromaDB.
-    3. Merge results.
-    4. Deduplicate using chunk_id.
-    5. Return final top-k documents.
+    Deterministic query expansion experiment.
 
     Note:
-    This is deterministic query expansion, not
-    LLM-generated query expansion.
+    This function is separate from the main agent search tool.
     """
 
     search_queries = [question]
-
-    # Focused query expansion for cross-document
-    # skill comparison questions.
 
     if any(
         term in question.lower()
@@ -1163,10 +1164,11 @@ def multi_query_search(
                 "does the candidate possess?"
             ),
             (
-                "What programming, AI/ML, GenAI, analytical, "
-                "and problem-solving skills are preferred "
-                "in the PwC job description?"
+                "What technical skills, programming languages, "
+                "experience, qualifications, and problem-solving "
+                "skills are required in the job description?"
             ),
+            question
         ]
 
     retrieved_documents = {}
@@ -1186,7 +1188,6 @@ def multi_query_search(
                 chunk_id = doc.page_content
 
             if chunk_id not in retrieved_documents:
-
                 retrieved_documents[chunk_id] = doc
 
     final_documents = list(
